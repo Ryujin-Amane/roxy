@@ -199,16 +199,31 @@ class Database:
 
     async def _open_postgres(self) -> bool:
         try:
+            from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+
             import asyncpg
 
             dsn = self.database_url
             if dsn.startswith("postgres://"):
                 dsn = "postgresql://" + dsn[len("postgres://") :]
+
+            # Strip libpq-only query params (e.g. channel_binding=require from
+            # Neon's dashboard URL) which asyncpg forwards as startup params
+            # and PgBouncer poolers reject.
+            parsed = urlparse(dsn)
+            kept_params = [
+                (k, v)
+                for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+                if k.lower() not in {"channel_binding"}
+            ]
+            clean_dsn = urlunparse(parsed._replace(query=urlencode(kept_params)))
+
             self._pool = await asyncpg.create_pool(
-                dsn=dsn,
+                dsn=clean_dsn,
                 min_size=1,
                 max_size=4,
                 command_timeout=15.0,
+                statement_cache_size=0,  # safe with Neon/Supabase PgBouncer poolers
             )
             async with self._pool.acquire() as conn:
                 await conn.execute(_PG_SCHEMA)
