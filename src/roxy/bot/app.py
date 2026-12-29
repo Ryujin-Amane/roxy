@@ -41,6 +41,7 @@ def build_application(settings: Settings, db: Database) -> Application:
 
     audio_filter = filters.VOICE | filters.AUDIO | filters.VIDEO_NOTE | filters.Document.ALL
     app.add_handler(MessageHandler(audio_filter, handlers.on_audio))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handlers.on_text))
 
     async def _post_init(application: Application) -> None:
         try:

@@ -21,12 +21,21 @@ from ..coaching import (
 )
 from ..config import Settings
 from ..errors import UserFacingError
-from ..identification import SongMatch, fetch_lyrics, identify_audio, search_song
+from ..identification import (
+    SongLyrics,
+    SongMatch,
+    fetch_lyrics,
+    fetch_song_lyrics,
+    identify_audio,
+    search_song,
+)
 from ..logging_setup import get_logger, recent_logs
 from ..storage import Database, UserPrefs
 from ..util import escape_html, format_duration, grade_letter, new_token
 from .keyboards import (
     leaderboard_keyboard,
+    lyrics_actions_keyboard,
+    lyrics_sync_keyboard,
     settings_keyboard,
     song_results_keyboard,
     start_keyboard,
@@ -46,6 +55,9 @@ class BotHandlers:
         self.db = db
         self.semaphore = asyncio.Semaphore(settings.max_concurrency)
         self._song_search_cache: dict[int, list[SongMatch]] = {}
+        self._lyrics_cache: dict[int, SongLyrics] = {}
+        self._awaiting_song: set[int] = set()
+        self._sync_tasks: dict[int, asyncio.Task[None]] = {}
 
     # ------------------------------------------------------------------
     # Commands
@@ -69,7 +81,7 @@ class BotHandlers:
                 "1. Send 20–90 seconds of singing (a cappella or over a track).\n"
                 "2. Want note-for-note comparison? Tap <i>Upload Reference</i> (or use /reference) "
                 "to send the original track first, then sing your take!\n"
-                "3. Singing bare a cappella? Use /song <i>name</i> so I know the song &amp; lyrics."
+                "3. Singing bare a cappella? Tap <i>Pick a Song</i> or just type the song name to get lyrics &amp; set the track."
             )
             await update.effective_message.reply_text(
                 text,
@@ -83,8 +95,8 @@ class BotHandlers:
         text = (
             "📖 <b>Roxy Commands</b>\n\n"
             "• <b>Send a voice note / MP3 / M4A / WAV</b> — Analyse &amp; grade your singing\n"
-            "• /song <code>&lt;title&gt;</code> — Pick the song you're singing (helps with lyrics &amp; accent feedback)\n"
-            "• /song <code>clear</code> — Clear the active song\n"
+            "• <b>Send any song name</b> (or tap <i>Pick a Song</i>) — Search song &amp; get lyrics to sing along\n"
+            "• /song <code>&lt;title&gt;</code> — Same song search (handy in group chats) or /song <code>clear</code>\n"
             "• /reference — Upload a clean original/karaoke track to grade against\n"
             "• /clearref — Remove your saved reference track\n"
             "• /history — View your last 10 takes &amp; score progress\n"
@@ -115,35 +127,40 @@ class BotHandlers:
                 else "No active song set."
             )
             await msg.reply_text(
-                f"{current}\n\nSend <code>/song Blinding Lights</code> to set one, or <code>/song clear</code>.",
+                f"{current}\n\nJust type a song name (or send <code>/song Blinding Lights</code>) to set one, or <code>/song clear</code>.",
                 parse_mode=ParseMode.HTML,
             )
             return
 
-        if query.lower() in {"clear", "off", "none", "reset"}:
-            prefs.active_song_title = ""
-            prefs.active_song_artist = ""
-            await self.db.save_user(prefs)
-            await msg.reply_text("Cleared your active song.")
+        self._awaiting_song.discard(user.id)
+        await self._search_and_prompt_song(msg, user.id, prefs, query)
+
+    async def on_text(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """Handle plain text messages as song searches without needing /song."""
+        user = update.effective_user
+        msg = update.effective_message
+        if not user or not msg:
             return
 
-        matches = await search_song(query, limit=4)
-        if not matches:
-            # Allow manual song title even if offline / obscure
-            prefs.active_song_title = query
-            prefs.active_song_artist = ""
-            await self.db.save_user(prefs)
-            await msg.reply_text(
-                f"🎵 Set active song to <b>{escape_html(query)}</b>.",
-                parse_mode=ParseMode.HTML,
-            )
+        query = (msg.text or "").strip()
+        if not query:
             return
 
-        self._song_search_cache[user.id] = matches
-        await msg.reply_text(
-            "Pick the matching song:",
-            reply_markup=song_results_keyboard(matches),
+        is_private = (msg.chat.type == "private") if msg.chat else True
+        is_awaiting = user.id in self._awaiting_song
+        is_reply_to_bot = bool(
+            msg.reply_to_message
+            and msg.reply_to_message.from_user
+            and msg.reply_to_message.from_user.is_bot
         )
+        if not (is_private or is_awaiting or is_reply_to_bot):
+            return
+
+        self._awaiting_song.discard(user.id)
+        prefs = await self.db.get_user(
+            user.id, user.username or "", user.full_name or ""
+        )
+        await self._search_and_prompt_song(msg, user.id, prefs, query)
 
     async def cmd_reference(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         user = update.effective_user
@@ -173,6 +190,8 @@ class BotHandlers:
         _safe_unlink(prefs.active_ref_path)
         prefs.active_ref_path = ""
         prefs.awaiting_reference = False
+        self._awaiting_song.discard(user.id)
+        self._stop_sync_task(user.id)
         await self.db.save_user(prefs)
         await msg.reply_text("🧹 Reference track cleared. Back to automatic / self-analysis mode.")
 
@@ -185,6 +204,8 @@ class BotHandlers:
             user.id, user.username or "", user.full_name or ""
         )
         prefs.awaiting_reference = False
+        self._awaiting_song.discard(user.id)
+        self._stop_sync_task(user.id)
         await self.db.save_user(prefs)
         await msg.reply_text("Cancelled. Send a singing clip whenever you're ready!")
 
@@ -298,8 +319,10 @@ class BotHandlers:
         )
 
         if data == "menu:song":
+            self._awaiting_song.add(user.id)
             await query.message.reply_text(  # type: ignore[union-attr]
-                "Send <code>/song title</code> (for example: <code>/song Someone Like You</code>).",
+                "🎵 Write the song name you want to sing (for example: <code>Someone Like You</code>).\n\n"
+                "<i>Tip: in private chat you can type any song name anytime — no /song command needed!</i>",
                 parse_mode=ParseMode.HTML,
             )
             return
@@ -376,6 +399,7 @@ class BotHandlers:
             return
 
         if data == "song:cancel":
+            self._awaiting_song.discard(user.id)
             await query.edit_message_text("Cancelled song search.")
             return
 
@@ -385,15 +409,57 @@ class BotHandlers:
                 matches = self._song_search_cache.get(user.id, [])
                 chosen = matches[idx]
             except (ValueError, IndexError):
-                await query.edit_message_text("Selection expired — run /song again.")
+                await query.edit_message_text("Selection expired — send the song name again.")
                 return
+            self._stop_sync_task(user.id)
             prefs.active_song_title = chosen.title
             prefs.active_song_artist = chosen.artist
             await self.db.save_user(prefs)
             await query.edit_message_text(
                 f"🎵 Active song set to <b>{escape_html(chosen.label)}</b>.\n"
-                "Now send your singing clip!",
+                "Fetching lyrics…",
                 parse_mode=ParseMode.HTML,
+            )
+            await self._send_lyrics_for_song(
+                query.message,  # type: ignore[arg-type]
+                user.id,
+                chosen.title,
+                chosen.artist,
+                chosen.label,
+            )
+            return
+
+        if data == "lyrics:stop":
+            self._stop_sync_task(user.id)
+            with contextlib.suppress(Exception):
+                await query.edit_message_text("⏹ Live lyrics sync stopped.")
+            return
+
+        if data == "lyrics:sync":
+            lyrics = self._lyrics_cache.get(user.id)
+            if (not lyrics or not lyrics.has_synced) and prefs.active_song_title:
+                lyrics = await fetch_song_lyrics(prefs.active_song_title, prefs.active_song_artist)
+                self._lyrics_cache[user.id] = lyrics
+            if not lyrics or not lyrics.has_synced:
+                await query.message.reply_text(  # type: ignore[union-attr]
+                    "No time-synced lyrics available for this song. Search a song first to get lyrics."
+                )
+                return
+
+            self._stop_sync_task(user.id)
+            label = (
+                f"{prefs.active_song_title} — {prefs.active_song_artist}"
+                if prefs.active_song_artist
+                else prefs.active_song_title or "Current Song"
+            )
+            initial_text = _format_sync_frame(label, lyrics.synced_lines, 0, 0.0)
+            sync_msg = await query.message.reply_text(  # type: ignore[union-attr]
+                initial_text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=lyrics_sync_keyboard(),
+            )
+            self._sync_tasks[user.id] = asyncio.create_task(
+                self._run_live_lyrics_sync(user.id, sync_msg, label, lyrics.synced_lines)
             )
 
     # ------------------------------------------------------------------
@@ -693,6 +759,180 @@ class BotHandlers:
                 f"<i>({e.takes_count} takes, best {e.best_score:.0f})</i>"
             )
         return "\n".join(lines)
+
+
+    async def _search_and_prompt_song(
+        self,
+        msg,
+        user_id: int,
+        prefs: UserPrefs,
+        query: str,
+    ) -> None:
+        if query.lower() in {"clear", "off", "none", "reset"}:
+            self._stop_sync_task(user_id)
+            prefs.active_song_title = ""
+            prefs.active_song_artist = ""
+            await self.db.save_user(prefs)
+            await msg.reply_text("Cleared your active song.")
+            return
+
+        matches = await search_song(query, limit=4)
+        if not matches:
+            # Allow manual song title even if offline / obscure
+            self._stop_sync_task(user_id)
+            prefs.active_song_title = query
+            prefs.active_song_artist = ""
+            await self.db.save_user(prefs)
+            await msg.reply_text(
+                f"🎵 Set active song to <b>{escape_html(query)}</b>.",
+                parse_mode=ParseMode.HTML,
+            )
+            await self._send_lyrics_for_song(msg, user_id, query, "", query)
+            return
+
+        self._song_search_cache[user_id] = matches
+        await msg.reply_text(
+            "Pick the matching song:",
+            reply_markup=song_results_keyboard(matches),
+        )
+
+    async def _send_lyrics_for_song(
+        self,
+        msg,
+        user_id: int,
+        title: str,
+        artist: str,
+        label: str,
+    ) -> None:
+        lyrics = await fetch_song_lyrics(title, artist)
+        self._lyrics_cache[user_id] = lyrics
+        if not lyrics.plain:
+            await msg.reply_text(
+                "<i>No lyrics found for this track — send your singing clip whenever you're ready!</i>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        header = f"🎶 <b>Lyrics — {escape_html(label)}</b>\n\n"
+        chunks = _chunk_lyrics(lyrics.plain, max_len=3500)
+        kb = lyrics_actions_keyboard(has_synced=lyrics.has_synced)
+        for idx, chunk in enumerate(chunks):
+            prefix = header if idx == 0 else ""
+            is_last = idx == len(chunks) - 1
+            await msg.reply_text(
+                f"{prefix}{escape_html(chunk)}",
+                parse_mode=ParseMode.HTML,
+                reply_markup=kb if is_last else None,
+            )
+
+    def _stop_sync_task(self, user_id: int) -> None:
+        task = self._sync_tasks.pop(user_id, None)
+        if task and not task.done():
+            task.cancel()
+
+    async def _run_live_lyrics_sync(
+        self,
+        user_id: int,
+        sync_msg,
+        label: str,
+        synced_lines: list[tuple[float, str]],
+    ) -> None:
+        if not synced_lines:
+            return
+        loop = asyncio.get_running_loop()
+        start_time = loop.time()
+        last_edit = start_time
+        idx = 0
+        total = len(synced_lines)
+        try:
+            while idx < total:
+                now = loop.time() - start_time
+                while idx + 1 < total and synced_lines[idx + 1][0] <= now:
+                    idx += 1
+
+                next_idx = idx + 1
+                if next_idx >= total:
+                    await asyncio.sleep(3.0)
+                    break
+
+                wait_s = max(0.2, synced_lines[next_idx][0] - now)
+                # Respect Telegram edit rate limits (~1.2s minimum between edits)
+                since_edit = loop.time() - last_edit
+                if wait_s < 1.2 - since_edit:
+                    wait_s = max(0.2, 1.2 - since_edit)
+                await asyncio.sleep(wait_s)
+
+                now = loop.time() - start_time
+                while idx + 1 < total and synced_lines[idx + 1][0] <= now:
+                    idx += 1
+
+                text = _format_sync_frame(label, synced_lines, idx, now)
+                try:
+                    await sync_msg.edit_text(
+                        text,
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=lyrics_sync_keyboard(),
+                    )
+                    last_edit = loop.time()
+                except Exception as exc:  # noqa: BLE001
+                    retry_after = getattr(exc, "retry_after", None)
+                    if retry_after:
+                        await asyncio.sleep(float(retry_after))
+                        last_edit = loop.time()
+                    else:
+                        log.debug("live lyrics sync edit stopped", extra={"error": str(exc)})
+                        return
+
+            with contextlib.suppress(Exception):
+                await sync_msg.edit_text(
+                    f"🎶 <b>End of lyrics — {escape_html(label)}</b>\n"
+                    "Send your singing clip whenever you're ready!",
+                    parse_mode=ParseMode.HTML,
+                )
+        except asyncio.CancelledError:
+            return
+        finally:
+            if self._sync_tasks.get(user_id) is asyncio.current_task():
+                self._sync_tasks.pop(user_id, None)
+
+
+def _format_sync_frame(
+    label: str,
+    synced_lines: list[tuple[float, str]],
+    idx: int,
+    elapsed_s: float,
+) -> str:
+    total_s = synced_lines[-1][0] if synced_lines else 0.0
+    parts = [
+        f"🎤 <b>Live Lyrics — {escape_html(label)}</b>  "
+        f"<code>[{format_duration(elapsed_s)} / {format_duration(total_s)}]</code>",
+        "",
+    ]
+    if idx > 0:
+        parts.append(f"<i>{escape_html(synced_lines[idx - 1][1])}</i>")
+    parts.append(f"▶ <b>{escape_html(synced_lines[idx][1])}</b>")
+    for lookahead in range(idx + 1, min(idx + 3, len(synced_lines))):
+        parts.append(escape_html(synced_lines[lookahead][1]))
+    return "\n".join(parts)
+
+
+def _chunk_lyrics(text: str, *, max_len: int = 3500) -> list[str]:
+    lines = text.splitlines()
+    chunks: list[str] = []
+    current: list[str] = []
+    current_len = 0
+    for line in lines:
+        add_len = len(line) + 1
+        if current and current_len + add_len > max_len:
+            chunks.append("\n".join(current))
+            current = [line]
+            current_len = add_len
+        else:
+            current.append(line)
+            current_len += add_len
+    if current:
+        chunks.append("\n".join(current))
+    return chunks or [text[:max_len]]
 
 
 def _guess_extension(msg) -> str:

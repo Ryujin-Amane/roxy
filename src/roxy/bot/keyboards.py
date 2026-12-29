@@ -63,3 +63,17 @@ def song_results_keyboard(matches: list[SongMatch]) -> InlineKeyboardMarkup:
         )
     buttons.append([InlineKeyboardButton("✖️ Cancel", callback_data="song:cancel")])
     return InlineKeyboardMarkup(buttons)
+
+
+def lyrics_actions_keyboard(*, has_synced: bool) -> InlineKeyboardMarkup | None:
+    if not has_synced:
+        return None
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton("▶ Live Sync Lyrics", callback_data="lyrics:sync")]]
+    )
+
+
+def lyrics_sync_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton("⏹ Stop Sync", callback_data="lyrics:stop")]]
+    )
