@@ -1,5 +1,5 @@
-"""Async SQLite persistence."""
+"""Async PostgreSQL / SQLite persistence for ratings & leaderboards."""
 
-from .db import Database, TakeRecord, UserPrefs
+from .db import Database, LeaderboardEntry, TakeRecord, UserPrefs, UserStats
 
-__all__ = ["Database", "TakeRecord", "UserPrefs"]
+__all__ = ["Database", "LeaderboardEntry", "TakeRecord", "UserPrefs", "UserStats"]

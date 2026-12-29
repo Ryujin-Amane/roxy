@@ -25,7 +25,12 @@ from ..identification import SongMatch, fetch_lyrics, identify_audio, search_son
 from ..logging_setup import get_logger, recent_logs
 from ..storage import Database, UserPrefs
 from ..util import escape_html, format_duration, grade_letter, new_token
-from .keyboards import settings_keyboard, song_results_keyboard, start_keyboard
+from .keyboards import (
+    leaderboard_keyboard,
+    settings_keyboard,
+    song_results_keyboard,
+    start_keyboard,
+)
 
 log = get_logger("bot")
 
@@ -49,7 +54,9 @@ class BotHandlers:
     async def cmd_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         user = update.effective_user
         if user and update.effective_message:
-            await self.db.get_user(user.id, user.username or "")
+            await self.db.get_user(
+                user.id, user.username or "", user.full_name or ""
+            )
             text = (
                 "🎤 <b>Hey! I'm Roxy — your free singing coach.</b>\n\n"
                 "Send me a <b>voice note</b> or <b>audio file</b> of you singing and I will:\n"
@@ -81,6 +88,8 @@ class BotHandlers:
             "• /reference — Upload a clean original/karaoke track to grade against\n"
             "• /clearref — Remove your saved reference track\n"
             "• /history — View your last 10 takes &amp; score progress\n"
+            "• /stats — Your personal singing stats &amp; community rank\n"
+            "• /leaderboard — Top average ratings, best takes &amp; most active singers\n"
             "• /settings — Toggle pitch chart image or AI accent coach\n"
             "• /cancel — Cancel waiting for reference upload\n\n"
             "<i>100% free &amp; open-source. Audio files are deleted right after analysis.</i>"
@@ -93,7 +102,9 @@ class BotHandlers:
         if not user or not msg:
             return
 
-        prefs = await self.db.get_user(user.id, user.username or "")
+        prefs = await self.db.get_user(
+            user.id, user.username or "", user.full_name or ""
+        )
         query = " ".join(context.args).strip() if context.args else ""
 
         if not query:
@@ -139,7 +150,9 @@ class BotHandlers:
         msg = update.effective_message
         if not user or not msg:
             return
-        prefs = await self.db.get_user(user.id, user.username or "")
+        prefs = await self.db.get_user(
+            user.id, user.username or "", user.full_name or ""
+        )
         prefs.awaiting_reference = True
         await self.db.save_user(prefs)
         await msg.reply_text(
@@ -154,7 +167,9 @@ class BotHandlers:
         msg = update.effective_message
         if not user or not msg:
             return
-        prefs = await self.db.get_user(user.id, user.username or "")
+        prefs = await self.db.get_user(
+            user.id, user.username or "", user.full_name or ""
+        )
         _safe_unlink(prefs.active_ref_path)
         prefs.active_ref_path = ""
         prefs.awaiting_reference = False
@@ -166,7 +181,9 @@ class BotHandlers:
         msg = update.effective_message
         if not user or not msg:
             return
-        prefs = await self.db.get_user(user.id, user.username or "")
+        prefs = await self.db.get_user(
+            user.id, user.username or "", user.full_name or ""
+        )
         prefs.awaiting_reference = False
         await self.db.save_user(prefs)
         await msg.reply_text("Cancelled. Send a singing clip whenever you're ready!")
@@ -194,12 +211,44 @@ class BotHandlers:
         lines.append(f"\nAverage over last {len(takes)}: <b>{avg:.1f}/100</b>")
         await msg.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
 
+    async def cmd_stats(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        user = update.effective_user
+        msg = update.effective_message
+        if not user or not msg:
+            return
+        await self.db.get_user(user.id, user.username or "", user.full_name or "")
+        text = await self._render_user_stats(user.id)
+        await msg.reply_text(text, parse_mode=ParseMode.HTML)
+
+    async def cmd_leaderboard(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        user = update.effective_user
+        msg = update.effective_message
+        if not user or not msg:
+            return
+        await self.db.get_user(user.id, user.username or "", user.full_name or "")
+        arg = (context.args[0].lower() if context.args else "avg").strip()
+        tab = (
+            "active"
+            if arg in {"active", "most", "usage", "takes"}
+            else "top"
+            if arg in {"top", "best", "single"}
+            else "avg"
+        )
+        text = await self._render_leaderboard(tab)
+        await msg.reply_text(
+            text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=leaderboard_keyboard(tab),
+        )
+
     async def cmd_settings(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         user = update.effective_user
         msg = update.effective_message
         if not user or not msg:
             return
-        prefs = await self.db.get_user(user.id, user.username or "")
+        prefs = await self.db.get_user(
+            user.id, user.username or "", user.full_name or ""
+        )
         await msg.reply_text(
             self._settings_summary(prefs),
             parse_mode=ParseMode.HTML,
@@ -244,7 +293,9 @@ class BotHandlers:
         await query.answer()
 
         data = query.data or ""
-        prefs = await self.db.get_user(user.id, user.username or "")
+        prefs = await self.db.get_user(
+            user.id, user.username or "", user.full_name or ""
+        )
 
         if data == "menu:song":
             await query.message.reply_text(  # type: ignore[union-attr]
@@ -258,6 +309,28 @@ class BotHandlers:
             await query.message.reply_text(  # type: ignore[union-attr]
                 "📎 Send the original/reference audio file or voice note now!"
             )
+            return
+        if data == "menu:leaderboard":
+            text = await self._render_leaderboard("avg")
+            await query.message.reply_text(  # type: ignore[union-attr]
+                text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=leaderboard_keyboard("avg"),
+            )
+            return
+        if data == "menu:stats":
+            text = await self._render_user_stats(user.id)
+            await query.message.reply_text(text, parse_mode=ParseMode.HTML)  # type: ignore[union-attr]
+            return
+        if data.startswith("lb:"):
+            tab = data.split(":", 1)[1]
+            text = await self._render_leaderboard(tab)
+            with contextlib.suppress(Exception):
+                await query.edit_message_text(
+                    text,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=leaderboard_keyboard(tab),
+                )
             return
         if data == "menu:history":
             takes = await self.db.recent_takes(user.id, limit=5)
@@ -358,7 +431,9 @@ class BotHandlers:
             )
             return
 
-        prefs = await self.db.get_user(user.id, user.username or "")
+        prefs = await self.db.get_user(
+            user.id, user.username or "", user.full_name or ""
+        )
         ext = _guess_extension(msg)
         work_dir = self.settings.work_dir
         work_dir.mkdir(parents=True, exist_ok=True)
@@ -537,6 +612,87 @@ class BotHandlers:
             f"• Pitch Chart Image: <b>{'ON' if prefs.send_chart else 'OFF'}</b>\n"
             f"• AI Accent &amp; Lyric Coach: <b>{ai_txt}</b>"
         )
+
+    async def _render_user_stats(self, user_id: int) -> str:
+        stats = await self.db.user_summary(user_id)
+        if stats is None:
+            return (
+                "📈 <b>Your Singing Stats</b>\n\n"
+                "No rated takes yet — send a voice note singing to appear on the leaderboard!"
+            )
+        rank_txt = (
+            f"#{stats.rank_by_avg} of {stats.total_ranked_users}"
+            if stats.rank_by_avg is not None
+            else "Unranked"
+        )
+        mins = stats.total_seconds / 60.0
+        return (
+            "📈 <b>Your Singing Stats</b>\n\n"
+            f"• Community Rank (Avg): <b>{rank_txt}</b>\n"
+            f"• Average Rating: <b>{stats.avg_score:.1f}/100 ({grade_letter(stats.avg_score)})</b>\n"
+            f"• Personal Best: <b>{stats.best_score:.1f}/100</b>\n"
+            f"• Takes Rated: <b>{stats.takes_count}</b> ({mins:.1f} min sung)\n\n"
+            "<b>Category Averages</b>\n"
+            f"• Pitch Accuracy: <b>{stats.avg_pitch:.1f}</b>\n"
+            f"• Rhythm &amp; Timing: <b>{stats.avg_rhythm:.1f}</b>\n"
+            f"• Key &amp; Scale: <b>{stats.avg_tonality:.1f}</b>\n"
+            f"• Tone &amp; Support: <b>{stats.avg_tone:.1f}</b>"
+        )
+
+    async def _render_leaderboard(self, tab: str = "avg") -> str:
+        medals = {1: "🥇", 2: "🥈", 3: "🥉"}
+        gstats = await self.db.global_stats()
+        header_meta = (
+            f"<i>{gstats['takes']} total takes rated across {gstats['users']} singers "
+            "(no audio saved — ratings only)</i>"
+        )
+
+        if tab == "active":
+            rows = await self.db.leaderboard_most_active(limit=10)
+            title = "🔥 <b>Leaderboard — Most Active Singers</b>"
+            if not rows:
+                return f"{title}\n\nNo takes recorded yet!"
+            lines = [title, header_meta, ""]
+            for e in rows:
+                badge = medals.get(e.rank, f"{e.rank}.")
+                mins = e.total_seconds / 60.0
+                lines.append(
+                    f"{badge} <b>{escape_html(e.label)}</b> — "
+                    f"<b>{e.takes_count}</b> takes ({mins:.1f} min, avg {e.avg_score:.1f})"
+                )
+            return "\n".join(lines)
+
+        if tab == "top":
+            rows = await self.db.leaderboard_top_takes(limit=10)
+            title = "⭐ <b>Leaderboard — Highest Single Takes</b>"
+            if not rows:
+                return f"{title}\n\nNo takes recorded yet!"
+            lines = [title, header_meta, ""]
+            for e in rows:
+                badge = medals.get(e.rank, f"{e.rank}.")
+                lines.append(
+                    f"{badge} <b>{e.best_score:.1f}/100 ({grade_letter(e.best_score)})</b> — "
+                    f"{escape_html(e.label)} · <i>{escape_html(e.top_song)}</i>"
+                )
+            return "\n".join(lines)
+
+        rows = await self.db.leaderboard_best_average(limit=10, min_takes=2)
+        min_note = " (min 2 takes)"
+        if len(rows) < 3:
+            rows = await self.db.leaderboard_best_average(limit=10, min_takes=1)
+            min_note = ""
+        title = f"🏆 <b>Leaderboard — Best Average Rating{min_note}</b>"
+        if not rows:
+            return f"{title}\n\nNo takes recorded yet!"
+        lines = [title, header_meta, ""]
+        for e in rows:
+            badge = medals.get(e.rank, f"{e.rank}.")
+            lines.append(
+                f"{badge} <b>{escape_html(e.label)}</b> — "
+                f"<b>{e.avg_score:.1f}/100 ({grade_letter(e.avg_score)})</b> "
+                f"<i>({e.takes_count} takes, best {e.best_score:.0f})</i>"
+            )
+        return "\n".join(lines)
 
 
 def _guess_extension(msg) -> str:

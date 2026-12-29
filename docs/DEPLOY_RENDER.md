@@ -20,6 +20,7 @@ Roxy is engineered to run completely free on a **Render Free Web Service** (512 
 4. Connect your GitHub repository. Render will automatically read `render.yaml`.
 5. When prompted for environment variables:
    - `TELEGRAM_BOT_TOKEN` *(required)* — paste your `@BotFather` token.
+   - `DATABASE_URL` *(recommended for persistent leaderboards, free forever)* — paste a free **Neon** ([neon.tech](https://neon.tech)) or **Supabase** ([supabase.com](https://supabase.com)) PostgreSQL connection string (`postgresql://...`). Only ratings, song titles, and usage counts are stored — **never audio**. Leave blank to fall back to local SQLite.
    - `ROXY_GEMINI_API_KEY` *(optional)* — paste your free Google AI Studio key, or leave blank.
    - `ROXY_ADMIN_IDS` *(optional)* — your numeric Telegram user ID from `@userinfobot` (enables `/admin`).
    - `ROXY_PUBLIC_URL` *(optional)* — your Render URL (e.g. `https://roxy.onrender.com`).

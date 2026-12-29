@@ -27,7 +27,7 @@ async def _run() -> int:
         log.error(str(exc))
         return 2
 
-    db = Database(settings.db_path)
+    db = Database(settings.db_path, database_url=settings.database_url)
     await db.open()
 
     app = build_application(settings, db)

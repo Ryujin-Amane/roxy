@@ -32,6 +32,8 @@ def build_application(settings: Settings, db: Database) -> Application:
     app.add_handler(CommandHandler("clearref", handlers.cmd_clearref))
     app.add_handler(CommandHandler("cancel", handlers.cmd_cancel))
     app.add_handler(CommandHandler("history", handlers.cmd_history))
+    app.add_handler(CommandHandler("stats", handlers.cmd_stats))
+    app.add_handler(CommandHandler(["leaderboard", "top", "lb"], handlers.cmd_leaderboard))
     app.add_handler(CommandHandler("settings", handlers.cmd_settings))
     app.add_handler(CommandHandler("admin", handlers.cmd_admin))
 
@@ -51,6 +53,8 @@ def build_application(settings: Settings, db: Database) -> Application:
                     BotCommand("reference", "Upload original track to compare against"),
                     BotCommand("clearref", "Clear saved reference track"),
                     BotCommand("history", "See your recent scores"),
+                    BotCommand("stats", "Your averages and rank"),
+                    BotCommand("leaderboard", "Top average ratings & most active singers"),
                     BotCommand("settings", "Toggle pitch chart & AI accent coach"),
                     BotCommand("help", "How Roxy works"),
                 ]

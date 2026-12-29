@@ -60,6 +60,7 @@ class Settings:
 
     # --- Storage ---
     db_path: Path = Path("data/roxy.sqlite3")
+    database_url: str = ""
 
     # --- Audio ---
     max_audio_seconds: float = 180.0
@@ -143,6 +144,7 @@ class Settings:
             "shazam": self.enable_shazam,
             "llm": "gemini" if self.gemini_api_key else "off",
             "llm_mode": self.llm_coaching,
+            "db_backend": "postgres" if self.database_url else "sqlite",
             "db_path": str(self.db_path),
             "public_url": self.public_url or None,
             "max_concurrency": self.max_concurrency,
@@ -218,6 +220,7 @@ def build_settings(environ: dict[str, str] | None = None) -> Settings:
         admin_ids=parse_int_list(g("ROXY_ADMIN_IDS")),
         bot_username=g("ROXY_BOT_USERNAME", "roxy").lstrip("@") or "roxy",
         db_path=Path(g("ROXY_DB_PATH", "data/roxy.sqlite3")),
+        database_url=g("DATABASE_URL") or g("ROXY_DATABASE_URL"),
         max_audio_seconds=gf("ROXY_MAX_AUDIO_SECONDS", 180.0),
         min_audio_seconds=gf("ROXY_MIN_AUDIO_SECONDS", 5.0),
         sample_rate=gi("ROXY_SAMPLE_RATE", 22050),

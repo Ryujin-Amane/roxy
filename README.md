@@ -104,7 +104,7 @@ Telegram Voice / Audio (.ogg, .mp3, .m4a, .wav, .flac)
 | Acoustic DSP | `praat-parselmouth`, `numpy`, `scipy` | $0 |
 | Song ID & Lyrics | `shazamio`, iTunes Search API, `lrclib.net` | $0 |
 | Accent & Lyric AI *(optional)* | Google AI Studio (`ROXY_GEMINI_API_KEY`) | $0 (free tier) |
-| Storage | Local SQLite via `aiosqlite` | $0 |
+| Storage (ratings & leaderboards only) | Free **Neon / Supabase** PostgreSQL (`DATABASE_URL`) or SQLite fallback | $0 |
 
 ---
 
@@ -163,6 +163,8 @@ docker run --rm --env-file .env -p 8080:8080 roxy:latest
 | `/reference` | Upload an original/karaoke track to compare note-by-note |
 | `/clearref` | Clear your saved reference track |
 | `/history` | View your last 10 takes and score average |
+| `/stats` | View your personal rating averages & community rank |
+| `/leaderboard` | Best average singing ratings, highest takes & most active singers |
 | `/settings` | Toggle pitch chart PNG and AI accent coach |
 | `/help` | Show usage tips & command list |
 

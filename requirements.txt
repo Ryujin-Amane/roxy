@@ -20,6 +20,7 @@ Pillow>=10.2
 
 # --- Storage ---
 aiosqlite>=0.20,<1
+asyncpg>=0.29,<1
 
 # --- HTTP client (Gemini coaching + health server) ---
 aiohttp>=3.9,<4

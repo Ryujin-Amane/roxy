@@ -16,9 +16,27 @@ def start_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton("📎 Upload Reference", callback_data="menu:ref"),
             ],
             [
-                InlineKeyboardButton("📈 My History", callback_data="menu:history"),
+                InlineKeyboardButton("🏆 Leaderboard", callback_data="menu:leaderboard"),
+                InlineKeyboardButton("📈 My Stats", callback_data="menu:stats"),
+            ],
+            [
                 InlineKeyboardButton("⚙️ Settings", callback_data="menu:settings"),
             ],
+        ]
+    )
+
+
+def leaderboard_keyboard(active_tab: str = "avg") -> InlineKeyboardMarkup:
+    def _lbl(key: str, label: str) -> str:
+        return f"• {label} •" if active_tab == key else label
+
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(_lbl("avg", "🏆 Best Avg"), callback_data="lb:avg"),
+                InlineKeyboardButton(_lbl("active", "🔥 Most Active"), callback_data="lb:active"),
+                InlineKeyboardButton(_lbl("top", "⭐ Top Takes"), callback_data="lb:top"),
+            ]
         ]
     )
 
