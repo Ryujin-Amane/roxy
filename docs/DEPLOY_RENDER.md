@@ -25,9 +25,13 @@ Roxy is engineered to run completely free on a **Render Free Web Service** (512 
    - `ROXY_PUBLIC_URL` *(optional)* — your Render URL (e.g. `https://roxy.onrender.com`).
 6. Click **Apply** and wait ~2–3 minutes for the build.
 
-## 3. Keeping the Free Tier Responsive
+## 3. Keeping the Free Tier Responsive (Self-Ping + UptimeRobot)
 
-- Render Free Web Services spin down after **15 minutes of no inbound HTTP requests**.
-- Roxy binds `$PORT` and exposes `GET /healthz` returning `200 OK`.
-- If you want Roxy to never sleep between singing sessions, you can point a free uptime monitor (such as UptimeRobot or cron-job.org) at `https://your-service.onrender.com/healthz` every 10–14 minutes. (Render gives 750 free instance hours/month, enough for 1 always-awake service.)
-- **Ephemeral disk note:** Render free instances wipe local disk on restart/redeploy, so `/history` resets across deploys. Audio uploads are deleted immediately after analysis (`ROXY_EPHEMERAL_AUDIO=1`).
+Render Free Web Services spin down after **15 minutes of no inbound HTTP requests**.
+Roxy includes **built-in self-pinging** (auto-reads Render's `RENDER_EXTERNAL_URL`) plus ultra-light `/ping` and `/healthz` endpoints (`GET` and `HEAD`) for free external monitors like **UptimeRobot**, **GitHub Actions**, or **Cloudflare Workers**.
+
+See [docs/KEEP_ALIVE.md](KEEP_ALIVE.md) for full setup instructions.
+
+## 4. Deploying with Docker on Render
+
+If you prefer creating a Web Service manually on Render and choosing **Docker** as the Runtime, Render automatically uses the root [`Dockerfile`](../Dockerfile) (which bundles `ffmpeg`, `ca-certificates`, and pre-built Python wheels). Simply set `TELEGRAM_BOT_TOKEN` in Render's Environment tab.

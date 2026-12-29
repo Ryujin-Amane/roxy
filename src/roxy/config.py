@@ -84,10 +84,14 @@ class Settings:
     llm_coaching: str = "auto"  # auto | always | off
     gemini_timeout: float = 45.0
 
-    # --- Web ---
+    # --- Web & Keep-Alive ---
     port: int = 8080
     metrics_token: str = ""
     public_url: str = ""
+    self_ping_enabled: bool = True
+    self_ping_interval: float = 480.0
+    ping_targets: tuple[str, ...] = ()
+    local_watchdog: bool = True
 
     # --- Runtime ---
     log_level: str = "INFO"
@@ -196,8 +200,13 @@ def build_settings(environ: dict[str, str] | None = None) -> Settings:
         raw = g(name)
         return default if raw == "" else _coerce_bool(raw, default)
 
-    # Render sets PORT for web services; respect it over our own default.
+    # Render sets PORT and RENDER_EXTERNAL_URL automatically for Web Services.
     port = gi("PORT", 0) or gi("ROXY_PORT", 8080)
+    public_url = (g("ROXY_PUBLIC_URL") or g("RENDER_EXTERNAL_URL")).rstrip("/")
+    raw_targets = g("ROXY_PING_TARGETS")
+    ping_targets = tuple(
+        t.strip() for t in raw_targets.replace("\n", ",").split(",") if t.strip()
+    )
 
     floor = gf("ROXY_PITCH_FLOOR", 65.0)
     ceiling = gf("ROXY_PITCH_CEILING", 1100.0)
@@ -226,7 +235,11 @@ def build_settings(environ: dict[str, str] | None = None) -> Settings:
         gemini_timeout=gf("ROXY_GEMINI_TIMEOUT", 45.0),
         port=port,
         metrics_token=g("ROXY_METRICS_TOKEN"),
-        public_url=g("ROXY_PUBLIC_URL").rstrip("/"),
+        public_url=public_url,
+        self_ping_enabled=gb("ROXY_SELF_PING", True),
+        self_ping_interval=max(60.0, gf("ROXY_PING_INTERVAL", 480.0)),
+        ping_targets=ping_targets,
+        local_watchdog=gb("ROXY_LOCAL_WATCHDOG", True),
         log_level=g("ROXY_LOG_LEVEL", "INFO").upper() or "INFO",
         log_json=gb("ROXY_LOG_JSON", False),
         max_concurrency=max(1, gi("ROXY_MAX_CONCURRENCY", 1)),

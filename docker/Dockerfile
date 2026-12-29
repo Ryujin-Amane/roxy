@@ -1,18 +1,33 @@
+# Mirror of root Dockerfile for `docker build -f docker/Dockerfile .`
 FROM python:3.11-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PYTHONPATH=/app/src
+    PYTHONPATH=/app/src \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_PREFER_BINARY=1 \
+    MPLCONFIGDIR=/tmp/matplotlib
 
 WORKDIR /app
 
-COPY requirements.txt pyproject.toml ./
-RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir -r requirements.txt
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ffmpeg \
+    ca-certificates \
+    curl \
+    libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY requirements.txt pyproject.toml README.md LICENSE ./
+RUN pip install --upgrade pip setuptools wheel && \
+    pip install --prefer-binary -r requirements.txt
 
 COPY src ./src
-RUN pip install --no-cache-dir --no-deps -e .
+RUN pip install --no-deps --no-build-isolation -e . && \
+    mkdir -p /app/data /app/tmp /tmp/matplotlib
 
 EXPOSE 8080
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD curl -fsS "http://127.0.0.1:${PORT:-8080}/ping" || exit 1
 
 CMD ["python", "-m", "roxy"]

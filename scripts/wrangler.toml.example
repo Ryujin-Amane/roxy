@@ -1,0 +1,9 @@
+name = "roxy-external-pinger"
+main = "cloudflare-worker-pinger.js"
+compatibility_date = "2026-01-01"
+
+[triggers]
+crons = ["*/10 * * * *"]
+
+[vars]
+PING_URLS = "https://your-roxy-app.onrender.com/ping,https://your-roxy-app.onrender.com/healthz"

@@ -12,7 +12,7 @@ from .config import load_settings, validate_for_run
 from .errors import ConfigError
 from .logging_setup import get_logger, setup_logging
 from .storage import Database
-from .web import WebServer
+from .web import KeepAliveManager, WebServer
 
 log = get_logger("main")
 
@@ -30,11 +30,17 @@ async def _run() -> int:
     db = Database(settings.db_path)
     await db.open()
 
-    web_server = WebServer(settings, stats_provider=db.global_stats)
-    await web_server.start()
-
     app = build_application(settings, db)
+    keepalive = KeepAliveManager(settings, bot=app.bot)
+
+    web_server = WebServer(
+        settings,
+        stats_provider=db.global_stats,
+        keepalive_provider=keepalive.stats.as_dict,
+    )
+    await web_server.start()
     await start_polling(app)
+    keepalive.start()
 
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -47,6 +53,7 @@ async def _run() -> int:
         await stop_event.wait()
     finally:
         log.info("shutting down Roxy")
+        await keepalive.stop()
         await stop_polling(app)
         await web_server.stop()
         await db.close()

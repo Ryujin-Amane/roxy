@@ -1,0 +1,20 @@
+name: External Keep-Alive Pinger
+
+# Set repository variable `ROXY_PING_URL` (Settings -> Secrets and variables -> Actions -> Variables)
+# to e.g. `https://your-roxy-app.onrender.com/ping` to activate free external pings every ~10 min.
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+jobs:
+  ping:
+    if: ${{ vars.ROXY_PING_URL != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping Roxy endpoint
+        run: |
+          echo "Pinging ${{ vars.ROXY_PING_URL }}..."
+          curl -fsSL --retry 2 --max-time 20 "${{ vars.ROXY_PING_URL }}"
+          echo ""

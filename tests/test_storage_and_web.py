@@ -9,7 +9,7 @@ import pytest
 
 from roxy.config import build_settings
 from roxy.storage import Database
-from roxy.web import WebServer
+from roxy.web import KeepAliveManager, WebServer
 
 
 @pytest.mark.asyncio
@@ -57,10 +57,30 @@ async def test_web_health_and_metrics(tmp_path: Path) -> None:
     cfg = build_settings({"PORT": "18089", "ROXY_METRICS_TOKEN": "secret-tok"})
     db = Database(tmp_path / "web.sqlite3")
     await db.open()
-    srv = WebServer(cfg, stats_provider=db.global_stats)
+    ka = KeepAliveManager(cfg)
+    srv = WebServer(
+        cfg,
+        stats_provider=db.global_stats,
+        keepalive_provider=ka.stats.as_dict,
+    )
     await srv.start()
     try:
         async with httpx.AsyncClient() as client:
+            p = await client.get("http://127.0.0.1:18089/ping")
+            assert p.status_code == 200
+            assert p.text == "pong"
+
+            ph = await client.head("http://127.0.0.1:18089/ping")
+            assert ph.status_code == 200
+
+            ok = await ka.ping_once("http://127.0.0.1:18089/ping")
+            assert ok is True
+            assert ka.stats.total_ok == 1
+
+            st = await client.get("http://127.0.0.1:18089/status")
+            assert st.status_code == 200
+            assert st.json()["keepalive"]["total_ok"] == 1
+
             r = await client.get("http://127.0.0.1:18089/healthz")
             assert r.status_code == 200
             assert r.json()["status"] == "ok"

@@ -23,17 +23,28 @@ log = get_logger("web")
 
 
 class WebServer:
-    def __init__(self, settings: Settings, stats_provider: Any = None) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        stats_provider: Any = None,
+        keepalive_provider: Any = None,
+    ) -> None:
         self.settings = settings
         self.stats_provider = stats_provider
+        self.keepalive_provider = keepalive_provider
         self.started_at = time.time()
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
 
     async def start(self) -> None:
         app = web.Application()
-        app.router.add_get("/", self._handle_index)
-        app.router.add_get("/healthz", self._handle_health)
+        for path, handler in (
+            ("/", self._handle_index),
+            ("/ping", self._handle_ping),
+            ("/healthz", self._handle_health),
+            ("/status", self._handle_status),
+        ):
+            app.router.add_get(path, handler)
         app.router.add_get("/metrics", self._handle_metrics)
 
         self._runner = web.AppRunner(app, access_log=None)
@@ -48,15 +59,43 @@ class WebServer:
             self._runner = None
             self._site = None
 
+    async def _handle_ping(self, request: web.Request) -> web.Response:
+        """Ultra-light endpoint for UptimeRobot, Cron-job.org, and self-pings."""
+        if request.method == "HEAD":
+            return web.Response(status=200)
+        return web.Response(text="pong", content_type="text/plain")
+
     async def _handle_health(self, request: web.Request) -> web.Response:
+        if request.method == "HEAD":
+            return web.Response(status=200)
         uptime = round(time.time() - self.started_at, 1)
-        payload = {
+        payload: dict[str, Any] = {
             "status": "ok",
             "version": __version__,
             "uptime_s": uptime,
             "ffmpeg": ffmpeg_available(),
             "shazam": self.settings.enable_shazam,
             "gemini": self.settings.llm_enabled,
+        }
+        if self.keepalive_provider is not None:
+            payload["keepalive"] = self.keepalive_provider()
+        return web.json_response(payload)
+
+    async def _handle_status(self, request: web.Request) -> web.Response:
+        if request.method == "HEAD":
+            return web.Response(status=200)
+        stats = (
+            await self.stats_provider()
+            if self.stats_provider is not None
+            else {"users": 0, "takes": 0, "avg_score": 0.0}
+        )
+        payload: dict[str, Any] = {
+            "status": "ok",
+            "version": __version__,
+            "uptime_s": round(time.time() - self.started_at, 1),
+            "public_url": self.settings.public_url or None,
+            "stats": stats,
+            "keepalive": self.keepalive_provider() if self.keepalive_provider else None,
         }
         return web.json_response(payload)
 
