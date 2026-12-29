@@ -1,0 +1,66 @@
+"""Process entrypoint: runs the Render HTTP health server + Telegram bot."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import signal
+import sys
+
+from .bot import build_application, start_polling, stop_polling
+from .config import load_settings, validate_for_run
+from .errors import ConfigError
+from .logging_setup import get_logger, setup_logging
+from .storage import Database
+from .web import WebServer
+
+log = get_logger("main")
+
+
+async def _run() -> int:
+    settings = load_settings()
+    setup_logging(settings.log_level, json_output=settings.log_json)
+
+    try:
+        validate_for_run(settings)
+    except ConfigError as exc:
+        log.error(str(exc))
+        return 2
+
+    db = Database(settings.db_path)
+    await db.open()
+
+    web_server = WebServer(settings, stats_provider=db.global_stats)
+    await web_server.start()
+
+    app = build_application(settings, db)
+    await start_polling(app)
+
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        with contextlib.suppress(NotImplementedError):
+            loop.add_signal_handler(sig, stop_event.set)
+
+    log.info("Roxy is ready", extra=settings.describe())
+    try:
+        await stop_event.wait()
+    finally:
+        log.info("shutting down Roxy")
+        await stop_polling(app)
+        await web_server.stop()
+        await db.close()
+
+    return 0
+
+
+def main() -> None:
+    try:
+        code = asyncio.run(_run())
+    except KeyboardInterrupt:
+        code = 0
+    sys.exit(code)
+
+
+if __name__ == "__main__":
+    main()

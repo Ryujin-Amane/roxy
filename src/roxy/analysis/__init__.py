@@ -1,0 +1,45 @@
+"""Public entry points for Roxy's audio analysis engine."""
+
+from .pipeline import analyse_audio
+from .types import (
+    AlignmentResult,
+    AnalysisResult,
+    ArticulationAnalysis,
+    AudioBuffer,
+    DimensionScore,
+    DynamicsAnalysis,
+    IntonationIssue,
+    Note,
+    Phrase,
+    PitchTrack,
+    RecordingQuality,
+    ReferenceMode,
+    RhythmAnalysis,
+    SoundReport,
+    TimbreAnalysis,
+    TimingIssue,
+    TonalityAnalysis,
+    VoiceRange,
+)
+
+__all__ = [
+    "AlignmentResult",
+    "AnalysisResult",
+    "ArticulationAnalysis",
+    "AudioBuffer",
+    "DimensionScore",
+    "DynamicsAnalysis",
+    "IntonationIssue",
+    "Note",
+    "Phrase",
+    "PitchTrack",
+    "RecordingQuality",
+    "ReferenceMode",
+    "RhythmAnalysis",
+    "SoundReport",
+    "TimbreAnalysis",
+    "TimingIssue",
+    "TonalityAnalysis",
+    "VoiceRange",
+    "analyse_audio",
+]

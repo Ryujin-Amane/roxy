@@ -1,0 +1,564 @@
+"""Telegram command, callback, and audio message handlers."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import io
+import time
+from pathlib import Path
+
+from telegram import Update
+from telegram.constants import ChatAction, ParseMode
+from telegram.ext import ContextTypes
+
+from ..analysis import AnalysisResult, analyse_audio
+from ..coaching import (
+    build_rule_coaching,
+    enrich_with_gemini,
+    format_report_html,
+    merge_insights,
+)
+from ..config import Settings
+from ..errors import UserFacingError
+from ..identification import SongMatch, fetch_lyrics, identify_audio, search_song
+from ..logging_setup import get_logger, recent_logs
+from ..storage import Database, UserPrefs
+from ..util import escape_html, format_duration, grade_letter, new_token
+from .keyboards import settings_keyboard, song_results_keyboard, start_keyboard
+
+log = get_logger("bot")
+
+
+class BotHandlers:
+    def __init__(
+        self,
+        *,
+        settings: Settings,
+        db: Database,
+    ) -> None:
+        self.settings = settings
+        self.db = db
+        self.semaphore = asyncio.Semaphore(settings.max_concurrency)
+        self._song_search_cache: dict[int, list[SongMatch]] = {}
+
+    # ------------------------------------------------------------------
+    # Commands
+    # ------------------------------------------------------------------
+
+    async def cmd_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        user = update.effective_user
+        if user and update.effective_message:
+            await self.db.get_user(user.id, user.username or "")
+            text = (
+                "🎤 <b>Hey! I'm Roxy — your free singing coach.</b>\n\n"
+                "Send me a <b>voice note</b> or <b>audio file</b> of you singing and I will:\n"
+                "• Identify the song when recognisable\n"
+                "• Grade your pitch, stability, rhythm, key, breath support &amp; diction\n"
+                "• Pinpoint exact timestamps of <b>pitch slips</b>, <b>where you slowed down</b>, "
+                "and <b>diction/accent slips</b>\n"
+                "• Send back a visual <b>Pitch &amp; Pacing Map</b>\n\n"
+                "<b>Tips for best results:</b>\n"
+                "1. Send 20–90 seconds of singing (a cappella or over a track).\n"
+                "2. Want note-for-note comparison? Tap <i>Upload Reference</i> (or use /reference) "
+                "to send the original track first, then sing your take!\n"
+                "3. Singing bare a cappella? Use /song <i>name</i> so I know the song &amp; lyrics."
+            )
+            await update.effective_message.reply_text(
+                text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=start_keyboard(),
+            )
+
+    async def cmd_help(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.effective_message:
+            return
+        text = (
+            "📖 <b>Roxy Commands</b>\n\n"
+            "• <b>Send a voice note / MP3 / M4A / WAV</b> — Analyse &amp; grade your singing\n"
+            "• /song <code>&lt;title&gt;</code> — Pick the song you're singing (helps with lyrics &amp; accent feedback)\n"
+            "• /song <code>clear</code> — Clear the active song\n"
+            "• /reference — Upload a clean original/karaoke track to grade against\n"
+            "• /clearref — Remove your saved reference track\n"
+            "• /history — View your last 10 takes &amp; score progress\n"
+            "• /settings — Toggle pitch chart image or AI accent coach\n"
+            "• /cancel — Cancel waiting for reference upload\n\n"
+            "<i>100% free &amp; open-source. Audio files are deleted right after analysis.</i>"
+        )
+        await update.effective_message.reply_text(text, parse_mode=ParseMode.HTML)
+
+    async def cmd_song(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        user = update.effective_user
+        msg = update.effective_message
+        if not user or not msg:
+            return
+
+        prefs = await self.db.get_user(user.id, user.username or "")
+        query = " ".join(context.args).strip() if context.args else ""
+
+        if not query:
+            current = (
+                f"Active song: <b>{escape_html(prefs.active_song_title)}</b>"
+                + (f" — {escape_html(prefs.active_song_artist)}" if prefs.active_song_artist else "")
+                if prefs.active_song_title
+                else "No active song set."
+            )
+            await msg.reply_text(
+                f"{current}\n\nSend <code>/song Blinding Lights</code> to set one, or <code>/song clear</code>.",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        if query.lower() in {"clear", "off", "none", "reset"}:
+            prefs.active_song_title = ""
+            prefs.active_song_artist = ""
+            await self.db.save_user(prefs)
+            await msg.reply_text("Cleared your active song.")
+            return
+
+        matches = await search_song(query, limit=4)
+        if not matches:
+            # Allow manual song title even if offline / obscure
+            prefs.active_song_title = query
+            prefs.active_song_artist = ""
+            await self.db.save_user(prefs)
+            await msg.reply_text(
+                f"🎵 Set active song to <b>{escape_html(query)}</b>.",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        self._song_search_cache[user.id] = matches
+        await msg.reply_text(
+            "Pick the matching song:",
+            reply_markup=song_results_keyboard(matches),
+        )
+
+    async def cmd_reference(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        user = update.effective_user
+        msg = update.effective_message
+        if not user or not msg:
+            return
+        prefs = await self.db.get_user(user.id, user.username or "")
+        prefs.awaiting_reference = True
+        await self.db.save_user(prefs)
+        await msg.reply_text(
+            "📎 Send me the <b>original / reference audio</b> now (voice note or audio file).\n"
+            "After that, every singing take you send will be aligned and graded against it!\n\n"
+            "Use /cancel to abort, or /clearref later to return to self-analysis.",
+            parse_mode=ParseMode.HTML,
+        )
+
+    async def cmd_clearref(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        user = update.effective_user
+        msg = update.effective_message
+        if not user or not msg:
+            return
+        prefs = await self.db.get_user(user.id, user.username or "")
+        _safe_unlink(prefs.active_ref_path)
+        prefs.active_ref_path = ""
+        prefs.awaiting_reference = False
+        await self.db.save_user(prefs)
+        await msg.reply_text("🧹 Reference track cleared. Back to automatic / self-analysis mode.")
+
+    async def cmd_cancel(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        user = update.effective_user
+        msg = update.effective_message
+        if not user or not msg:
+            return
+        prefs = await self.db.get_user(user.id, user.username or "")
+        prefs.awaiting_reference = False
+        await self.db.save_user(prefs)
+        await msg.reply_text("Cancelled. Send a singing clip whenever you're ready!")
+
+    async def cmd_history(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        user = update.effective_user
+        msg = update.effective_message
+        if not user or not msg:
+            return
+        takes = await self.db.recent_takes(user.id, limit=10)
+        if not takes:
+            await msg.reply_text("No takes recorded yet. Send a voice note singing to get your first score!")
+            return
+
+        lines = ["📈 <b>Your Recent Takes</b>", ""]
+        for t in takes:
+            title = t.song_title or "Freeform take"
+            stamp = time.strftime("%b %d %H:%M", time.localtime(t.created_at))
+            grade = grade_letter(t.overall_score)
+            lines.append(
+                f"• <b>{t.overall_score:.0f}/100 ({grade})</b> — {escape_html(title)} "
+                f"<i>({format_duration(t.duration_s)}, {stamp})</i>"
+            )
+        avg = sum(t.overall_score for t in takes) / len(takes)
+        lines.append(f"\nAverage over last {len(takes)}: <b>{avg:.1f}/100</b>")
+        await msg.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+
+    async def cmd_settings(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        user = update.effective_user
+        msg = update.effective_message
+        if not user or not msg:
+            return
+        prefs = await self.db.get_user(user.id, user.username or "")
+        await msg.reply_text(
+            self._settings_summary(prefs),
+            parse_mode=ParseMode.HTML,
+            reply_markup=settings_keyboard(prefs, gemini_available=self.settings.llm_enabled),
+        )
+
+    async def cmd_admin(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        user = update.effective_user
+        msg = update.effective_message
+        if not user or not msg:
+            return
+        if not self.settings.is_admin(user.id):
+            await msg.reply_text("Admin only.")
+            return
+
+        sub = (context.args[0].lower() if context.args else "stats").strip()
+        if sub == "logs":
+            lines = recent_logs(25)
+            body = "\n".join(lines) if lines else "(no logs yet)"
+            await msg.reply_text(f"<pre>{escape_html(body[-3500:])}</pre>", parse_mode=ParseMode.HTML)
+            return
+
+        stats = await self.db.global_stats()
+        desc = self.settings.describe()
+        await msg.reply_text(
+            "🛠 <b>Roxy Admin Stats</b>\n"
+            f"• Users: {stats['users']} | Takes: {stats['takes']} | Avg score: {stats['avg_score']}\n"
+            f"• Shazam: {desc['shazam']} | LLM: {desc['llm']}\n"
+            f"• Max clip: {desc['max_audio_seconds']}s | Concurrency: {desc['max_concurrency']}",
+            parse_mode=ParseMode.HTML,
+        )
+
+    # ------------------------------------------------------------------
+    # Callbacks
+    # ------------------------------------------------------------------
+
+    async def on_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        query = update.callback_query
+        user = update.effective_user
+        if not query or not user:
+            return
+        await query.answer()
+
+        data = query.data or ""
+        prefs = await self.db.get_user(user.id, user.username or "")
+
+        if data == "menu:song":
+            await query.message.reply_text(  # type: ignore[union-attr]
+                "Send <code>/song title</code> (for example: <code>/song Someone Like You</code>).",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        if data == "menu:ref":
+            prefs.awaiting_reference = True
+            await self.db.save_user(prefs)
+            await query.message.reply_text(  # type: ignore[union-attr]
+                "📎 Send the original/reference audio file or voice note now!"
+            )
+            return
+        if data == "menu:history":
+            takes = await self.db.recent_takes(user.id, limit=5)
+            if not takes:
+                await query.message.reply_text("No takes recorded yet!")  # type: ignore[union-attr]
+            else:
+                lines = [
+                    f"• <b>{t.overall_score:.0f}/100</b> — {escape_html(t.song_title or 'Freeform')}"
+                    for t in takes
+                ]
+                await query.message.reply_text(  # type: ignore[union-attr]
+                    "📈 <b>Last 5 takes</b>\n" + "\n".join(lines),
+                    parse_mode=ParseMode.HTML,
+                )
+            return
+        if data == "menu:settings":
+            await query.message.reply_text(  # type: ignore[union-attr]
+                self._settings_summary(prefs),
+                parse_mode=ParseMode.HTML,
+                reply_markup=settings_keyboard(prefs, gemini_available=self.settings.llm_enabled),
+            )
+            return
+
+        if data == "cfg:toggle_chart":
+            prefs.send_chart = not prefs.send_chart
+            await self.db.save_user(prefs)
+        elif data == "cfg:toggle_gemini":
+            prefs.use_gemini = not prefs.use_gemini
+            await self.db.save_user(prefs)
+        elif data == "cfg:clear_ctx":
+            _safe_unlink(prefs.active_ref_path)
+            prefs.active_song_title = ""
+            prefs.active_song_artist = ""
+            prefs.active_ref_path = ""
+            await self.db.save_user(prefs)
+
+        if data.startswith("cfg:"):
+            await query.edit_message_text(
+                self._settings_summary(prefs),
+                parse_mode=ParseMode.HTML,
+                reply_markup=settings_keyboard(prefs, gemini_available=self.settings.llm_enabled),
+            )
+            return
+
+        if data == "song:cancel":
+            await query.edit_message_text("Cancelled song search.")
+            return
+
+        if data.startswith("song:pick:"):
+            try:
+                idx = int(data.split(":")[-1])
+                matches = self._song_search_cache.get(user.id, [])
+                chosen = matches[idx]
+            except (ValueError, IndexError):
+                await query.edit_message_text("Selection expired — run /song again.")
+                return
+            prefs.active_song_title = chosen.title
+            prefs.active_song_artist = chosen.artist
+            await self.db.save_user(prefs)
+            await query.edit_message_text(
+                f"🎵 Active song set to <b>{escape_html(chosen.label)}</b>.\n"
+                "Now send your singing clip!",
+                parse_mode=ParseMode.HTML,
+            )
+
+    # ------------------------------------------------------------------
+    # Audio ingestion & pipeline execution
+    # ------------------------------------------------------------------
+
+    async def on_audio(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        msg = update.effective_message
+        user = update.effective_user
+        if not msg or not user:
+            return
+
+        attachment = msg.voice or msg.audio or msg.video_note or msg.document
+        if attachment is None:
+            return
+
+        # Guard documents so random non-audio files are ignored politely
+        if (
+            msg.document
+            and msg.document.mime_type
+            and not (
+                msg.document.mime_type.startswith("audio/")
+                or msg.document.mime_type.startswith("video/")
+            )
+        ):
+            await msg.reply_text("Please send a voice note or an audio file (MP3, OGG, M4A, WAV, FLAC).")
+            return
+
+        # Enforce Telegram download size cap (20 MB on standard Bot API)
+        file_size = getattr(attachment, "file_size", None) or 0
+        if file_size > 19 * 1024 * 1024:
+            await msg.reply_text(
+                "That file is over 19 MB, which hits Telegram's bot download limit. "
+                "Please trim or send a compressed voice note / MP3."
+            )
+            return
+
+        prefs = await self.db.get_user(user.id, user.username or "")
+        ext = _guess_extension(msg)
+        work_dir = self.settings.work_dir
+        work_dir.mkdir(parents=True, exist_ok=True)
+        local_path = work_dir / f"take_{user.id}_{new_token(6)}{ext}"
+
+        try:
+            await msg.chat.send_action(ChatAction.TYPING)
+            tg_file = await context.bot.get_file(attachment.file_id)
+            await tg_file.download_to_drive(custom_path=str(local_path))
+
+            # Reference upload flow
+            caption = (msg.caption or "").strip().lower()
+            if prefs.awaiting_reference or caption in {"ref", "reference"}:
+                _safe_unlink(prefs.active_ref_path)
+                ref_dest = work_dir / f"ref_{user.id}_{new_token(6)}{ext}"
+                local_path.replace(ref_dest)
+                prefs.active_ref_path = str(ref_dest)
+                prefs.awaiting_reference = False
+                # Try to recognise the reference automatically!
+                match = await identify_audio(
+                    ref_dest,
+                    timeout=self.settings.shazam_timeout,
+                    enabled=self.settings.enable_shazam,
+                )
+                if match:
+                    prefs.active_song_title = match.title
+                    prefs.active_song_artist = match.artist
+                await self.db.save_user(prefs)
+                song_note = f" (identified as <b>{escape_html(match.label)}</b>)" if match else ""
+                await msg.reply_text(
+                    f"📎 Reference track saved{song_note}!\n"
+                    "Now send me your singing take and I'll compare it note-by-note.",
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+
+            status_msg = await msg.reply_text("🎧 Listening and analysing your singing…")
+
+            # Run Shazam & DSP concurrently or sequentially under semaphore
+            async with self.semaphore:
+                shazam_task = asyncio.create_task(
+                    identify_audio(
+                        local_path,
+                        timeout=self.settings.shazam_timeout,
+                        enabled=self.settings.enable_shazam and not prefs.active_song_title,
+                    )
+                )
+
+                ref_path = (
+                    prefs.active_ref_path
+                    if prefs.active_ref_path and Path(prefs.active_ref_path).exists()
+                    else None
+                )
+
+                analysis_coro = asyncio.to_thread(
+                    analyse_audio,
+                    local_path,
+                    reference_path=ref_path,
+                    song_title=prefs.active_song_title,
+                    song_artist=prefs.active_song_artist,
+                    settings=self.settings,
+                    render_plot=prefs.send_chart,
+                )
+                result: AnalysisResult = await asyncio.wait_for(
+                    analysis_coro, timeout=self.settings.analysis_timeout
+                )
+                match = await shazam_task
+
+                if match and not result.song_title:
+                    result.song_title = match.title
+                    result.song_artist = match.artist
+
+                # Fetch free lyrics if we know the song
+                lyrics_hint = ""
+                if result.song_title and prefs.use_gemini and self.settings.llm_enabled:
+                    lyrics_hint = await fetch_lyrics(result.song_title, result.song_artist)
+
+                feedback = build_rule_coaching(result)
+
+                if prefs.use_gemini and self.settings.llm_enabled:
+                    insights = await enrich_with_gemini(
+                        local_path,
+                        result,
+                        settings=self.settings,
+                        lyrics_hint=lyrics_hint,
+                    )
+                    feedback = merge_insights(feedback, insights, result)
+                    if insights and insights.song_guess and not result.song_title:
+                        result.song_title = insights.song_guess
+                        result.song_artist = insights.artist_guess
+
+            # Persist take summary
+            if result.score:
+                pitch_d = result.score.get("pitch")
+                rhythm_d = result.score.get("rhythm")
+                tonal_d = result.score.get("tonality")
+                tone_d = result.score.get("tone")
+                await self.db.record_take(
+                    user_id=user.id,
+                    song_title=result.song_title,
+                    song_artist=result.song_artist,
+                    mode=result.mode,
+                    duration_s=result.duration,
+                    overall_score=result.score.overall,
+                    pitch_score=pitch_d.score if pitch_d else 0.0,
+                    rhythm_score=rhythm_d.score if rhythm_d else 0.0,
+                    tonality_score=tonal_d.score if tonal_d else 0.0,
+                    tone_score=tone_d.score if tone_d else 0.0,
+                    key_name=result.tonality.key_name if result.tonality else "",
+                    tempo_bpm=result.rhythm.tempo_bpm if result.rhythm else 0.0,
+                )
+
+            # Remove "Listening..." placeholder cleanly
+            with contextlib.suppress(Exception):
+                await status_msg.delete()
+
+            # Send visual chart first if rendered
+            if prefs.send_chart and result.plot_png:
+                await msg.reply_photo(
+                    photo=io.BytesIO(result.plot_png),
+                    caption=(
+                        f"🎼 {result.song_title or 'Your Take'} · "
+                        f"{result.score.overall:.0f}/100 ({result.score.grade})"
+                        if result.score
+                        else "🎼 Vocal Pitch & Pacing Map"
+                    ),
+                )
+
+            # Send coaching report
+            messages = format_report_html(
+                result,
+                feedback,
+                gemini_enabled=prefs.use_gemini and self.settings.llm_enabled,
+            )
+            for chunk in messages:
+                await msg.reply_text(chunk, parse_mode=ParseMode.HTML)
+
+        except UserFacingError as exc:
+            await msg.reply_text(exc.render())
+        except TimeoutError:
+            await msg.reply_text(
+                "⏱ That clip took too long to analyse on this server. "
+                "Try sending a 30–60 second clip instead."
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.exception("unexpected error handling audio", extra={"error": str(exc)})
+            await msg.reply_text(
+                "Something went wrong while analysing that audio. "
+                "Please try another clip or format (voice note / MP3 / WAV)."
+            )
+        finally:
+            if self.settings.ephemeral_audio and not self.settings.keep_work_files:
+                _safe_unlink(local_path)
+
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+
+    def _settings_summary(self, prefs: UserPrefs) -> str:
+        song_txt = (
+            f"{escape_html(prefs.active_song_title)}"
+            + (f" — {escape_html(prefs.active_song_artist)}" if prefs.active_song_artist else "")
+            if prefs.active_song_title
+            else "Auto-detect"
+        )
+        ref_txt = "Set (active)" if prefs.active_ref_path else "None"
+        ai_txt = (
+            ("ON" if prefs.use_gemini else "OFF")
+            if self.settings.llm_enabled
+            else "Unavailable (no ROXY_GEMINI_API_KEY)"
+        )
+        return (
+            "⚙️ <b>Your Roxy Settings</b>\n\n"
+            f"• Active Song: <b>{song_txt}</b>\n"
+            f"• Reference Track: <b>{ref_txt}</b>\n"
+            f"• Pitch Chart Image: <b>{'ON' if prefs.send_chart else 'OFF'}</b>\n"
+            f"• AI Accent &amp; Lyric Coach: <b>{ai_txt}</b>"
+        )
+
+
+def _guess_extension(msg) -> str:
+    if msg.voice:
+        return ".ogg"
+    if msg.video_note:
+        return ".mp4"
+    name = ""
+    if msg.audio and msg.audio.file_name:
+        name = msg.audio.file_name
+    elif msg.document and msg.document.file_name:
+        name = msg.document.file_name
+    suffix = Path(name).suffix.lower() if name else ""
+    return suffix if suffix else ".mp3"
+
+
+def _safe_unlink(path: str | Path | None) -> None:
+    if not path:
+        return
+    try:
+        p = Path(path)
+        if p.exists():
+            p.unlink()
+    except OSError:
+        pass

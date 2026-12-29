@@ -1,0 +1,47 @@
+# Render Blueprint — deploy Roxy straight from this file.
+#
+#   1. Push this repo to GitHub.
+#   2. Render Dashboard -> New -> Blueprint -> pick the repo.
+#   3. Render reads this file and creates the service. Fill in the secrets it
+#      asks for (TELEGRAM_BOT_TOKEN is the only required one).
+#
+# Why a Web Service and not a Background Worker?
+#   Render's free tier covers Web Services only. Background Workers are paid.
+#   So Roxy runs the bot with long polling *and* serves a tiny HTTP endpoint on
+#   $PORT. That keeps Render happy, lets it health-check the deploy, and gives
+#   you a project landing page for free.
+
+services:
+  - type: web
+    name: roxy
+    runtime: python
+    plan: free
+    region: frankfurt # pick the region closest to you
+    branch: main
+    buildCommand: pip install --upgrade pip && pip install -r requirements.txt && pip install --no-deps -e .
+    startCommand: python -m roxy
+    healthCheckPath: /healthz
+    autoDeployTrigger: commit
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.9
+      - key: PYTHONPATH
+        value: src
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false # set in the dashboard; never commit it
+      - key: ROXY_ADMIN_IDS
+        sync: false
+      - key: ROXY_GEMINI_API_KEY
+        sync: false
+      - key: ROXY_PUBLIC_URL
+        sync: false
+      - key: ROXY_MAX_AUDIO_SECONDS
+        value: "180"
+      - key: ROXY_ENABLE_SHAZAM
+        value: "1"
+      - key: ROXY_EPHEMERAL_AUDIO
+        value: "1"
+      - key: ROXY_LOG_LEVEL
+        value: INFO
+      # Render injects PORT itself; ROXY_DB_PATH deliberately defaults into the
+      # ephemeral disk because free-tier Render has no persistent volume.

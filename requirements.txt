@@ -1,0 +1,33 @@
+# Roxy — core runtime dependencies (all free, all open source)
+# Kept intentionally lean so it builds fast and fits Render's free 512 MB tier.
+
+# --- Telegram ---
+python-telegram-bot[rate-limiter]>=21.6,<23
+
+# --- Numerics / DSP ---
+numpy>=1.26,<3
+scipy>=1.11,<2
+
+# --- Voice analysis (Praat bindings; manylinux wheels, no compiler needed) ---
+praat-parselmouth>=0.4.3,<1
+
+# --- Audio decoding: ships a static ffmpeg binary, so no apt-get required ---
+imageio-ffmpeg>=0.5.1,<1
+
+# --- Plots (pitch contour PNG rendered in-process) ---
+matplotlib>=3.8,<4
+Pillow>=10.2
+
+# --- Storage ---
+aiosqlite>=0.20,<1
+
+# --- HTTP client (Gemini coaching + health server) ---
+aiohttp>=3.9,<4
+httpx>=0.27,<1
+
+# --- Config ---
+python-dotenv>=1.0,<2
+
+# --- Song identification (no API key required) ---
+# Pulls in a compiled fingerprinting core (~25 MB). Disable with ROXY_ENABLE_SHAZAM=0.
+shazamio>=0.7.0

@@ -1,0 +1,47 @@
+"""Inline keyboards for Telegram interactions."""
+
+from __future__ import annotations
+
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
+from ..identification import SongMatch
+from ..storage import UserPrefs
+
+
+def start_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("🎵 Pick a Song", callback_data="menu:song"),
+                InlineKeyboardButton("📎 Upload Reference", callback_data="menu:ref"),
+            ],
+            [
+                InlineKeyboardButton("📈 My History", callback_data="menu:history"),
+                InlineKeyboardButton("⚙️ Settings", callback_data="menu:settings"),
+            ],
+        ]
+    )
+
+
+def settings_keyboard(prefs: UserPrefs, *, gemini_available: bool) -> InlineKeyboardMarkup:
+    chart_lbl = "📊 Pitch Chart: ON" if prefs.send_chart else "📊 Pitch Chart: OFF"
+    rows = [
+        [InlineKeyboardButton(chart_lbl, callback_data="cfg:toggle_chart")],
+    ]
+    if gemini_available:
+        ai_lbl = "🧠 AI Accent Coach: ON" if prefs.use_gemini else "🧠 AI Accent Coach: OFF"
+        rows.append([InlineKeyboardButton(ai_lbl, callback_data="cfg:toggle_gemini")])
+    if prefs.active_song_title or prefs.active_ref_path:
+        rows.append([InlineKeyboardButton("🧹 Clear Active Song & Reference", callback_data="cfg:clear_ctx")])
+    return InlineKeyboardMarkup(rows)
+
+
+def song_results_keyboard(matches: list[SongMatch]) -> InlineKeyboardMarkup:
+    buttons = []
+    for idx, m in enumerate(matches[:4]):
+        label = f"{m.title} — {m.artist}" if m.artist else m.title
+        buttons.append(
+            [InlineKeyboardButton(label[:56], callback_data=f"song:pick:{idx}")]
+        )
+    buttons.append([InlineKeyboardButton("✖️ Cancel", callback_data="song:cancel")])
+    return InlineKeyboardMarkup(buttons)
